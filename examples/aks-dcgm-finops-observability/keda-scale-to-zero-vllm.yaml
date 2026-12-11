@@ -1,0 +1,34 @@
+# Optional reference KEDA ScaledObject for scaling standalone/intermittent vLLM deployments
+# running alongside KAITO to zero replicas during idle windows so Karpenter / Cluster Autoscaler
+# can reclaim GPU VMs.
+#
+# Note: Do NOT target a Deployment/StatefulSet directly owned by a KAITO Workspace reconciler,
+# as KAITO manages its replica count. For native KAITO autoscaling, use InferenceSet + KEDA KAITO Scaler.
+
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: vllm-inference-scale-to-zero
+  namespace: ai-inference
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: vllm-standalone-inference
+  pollingInterval: 30
+  cooldownPeriod: 900       # 15 minutes idle window before scaling to 0 (prevents frequent cold starts)
+  idleReplicaCount: 0
+  minReplicaCount: 1
+  maxReplicaCount: 4
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus-operated.monitoring.svc:9090
+        metricName: vllm_active_and_waiting_requests
+        query: |
+          sum(
+            vllm:num_requests_running{namespace="ai-inference"}
+            + vllm:num_requests_waiting{namespace="ai-inference"}
+          )
+        threshold: "4"
+        activationThreshold: "1"

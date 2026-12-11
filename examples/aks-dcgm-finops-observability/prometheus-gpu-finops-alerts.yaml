@@ -1,0 +1,99 @@
+# Prometheus alert rules combining NVIDIA DCGM telemetry and KAITO vLLM inference metrics
+# for GPU FinOps governance and SRE reliability on AKS.
+
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: kaito-aks-gpu-finops-sre
+  namespace: ai-inference
+  labels:
+    role: alert-rules
+    app.kubernetes.io/part-of: kaito-finops-demo
+spec:
+  groups:
+    - name: gpu-finops
+      interval: 1m
+      rules:
+        - alert: GPUIdleWasteHigh
+          expr: avg by (node, gpu, modelName) (DCGM_FI_DEV_GPU_UTIL) < 5
+          for: 30m
+          labels:
+            severity: warning
+            category: finops
+          annotations:
+            summary: "Idle GPU detected on node {{ $labels.node }} ({{ $labels.modelName }})"
+            description: >
+              GPU {{ $labels.gpu }} on node {{ $labels.node }} has remained below 5% compute
+              utilization for over 30 minutes. Consider scaling to zero, deallocating the
+              non-production KAITO Workspace, or right-sizing the VM SKU.
+
+        - alert: GPUUnderutilizedVRAMCandidate
+          expr: >
+            (
+              DCGM_FI_DEV_FB_USED
+              / (DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE)
+            ) < 0.25
+            and on(node, gpu) DCGM_FI_DEV_GPU_UTIL > 5
+          for: 2h
+          labels:
+            severity: info
+            category: finops
+          annotations:
+            summary: "Underutilized GPU VRAM on node {{ $labels.node }}"
+            description: >
+              GPU {{ $labels.gpu }} is active but using less than 25% of its VRAM for over 2 hours.
+              Evaluate a smaller GPU SKU or MIG/Time-Slicing consolidation for compatible workloads.
+
+    - name: gpu-sre-reliability
+      interval: 30s
+      rules:
+        - alert: GPUVRAMSaturationCritical
+          expr: >
+            (
+              DCGM_FI_DEV_FB_USED
+              / (DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE)
+            ) > 0.92
+          for: 5m
+          labels:
+            severity: critical
+            category: sre
+          annotations:
+            summary: "GPU VRAM above 92% on node {{ $labels.node }} (GPU {{ $labels.gpu }})"
+            description: >
+              High risk of CUDA OutOfMemoryError on vLLM KV-Cache. Review gpu-memory-utilization,
+              max-model-len, or scale out inference replicas.
+
+        - alert: GPUXidHardwareErrorDetected
+          expr: increase(DCGM_FI_DEV_XID_ERRORS[5m]) > 0
+          for: 1m
+          labels:
+            severity: critical
+            category: hardware
+          annotations:
+            summary: "NVIDIA Xid error detected on node {{ $labels.node }}"
+            description: >
+              One or more NVIDIA Xid hardware/driver errors occurred on GPU {{ $labels.gpu }}
+              in the last 5 minutes. Inspect dmesg/nvidia-smi and evaluate preventive cordon and drain.
+
+        - alert: GPUThermalThrottlingRisk
+          expr: DCGM_FI_DEV_GPU_TEMP > 82
+          for: 5m
+          labels:
+            severity: warning
+            category: hardware
+          annotations:
+            summary: "High GPU temperature ({{ $value }}C) on node {{ $labels.node }}"
+            description: >
+              GPU temperature exceeded 82C for 5 minutes, risking thermal throttling and degraded TTFT/TPOT.
+
+        - alert: KAITOVLLMRequestQueueHigh
+          expr: sum by (namespace, pod) (vllm:num_requests_waiting) > 10
+          for: 5m
+          labels:
+            severity: warning
+            category: inference
+          annotations:
+            summary: "High vLLM request queue on {{ $labels.namespace }}/{{ $labels.pod }}"
+            description: >
+              More than 10 inference requests have been waiting in the vLLM queue for 5 minutes.
+              Check KAITO autoscaling configuration or GPU saturation.

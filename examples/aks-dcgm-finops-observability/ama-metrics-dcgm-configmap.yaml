@@ -1,0 +1,29 @@
+# Enables NVIDIA DCGM Exporter scraping in Azure Monitor Managed Service for Prometheus.
+# Includes a curated metric keep-list to capture essential SRE & FinOps telemetry
+# without inflating Prometheus time-series ingestion costs.
+# Reference: https://learn.microsoft.com/en-us/azure/aks/
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ama-metrics-settings-configmap
+  namespace: kube-system
+data:
+  schema-version: v1
+  config-version: ver1
+  default-scrape-settings-enabled: |-
+    kubelet = true
+    coredns = false
+    cadvisor = true
+    kubeproxy = false
+    apiserver = false
+    kubestate = true
+    nodeexporter = true
+    windowsexporter = false
+    windowskubeproxy = false
+    kappiebasic = true
+    dcgmexporter = true
+  default-targets-metrics-keep-list: |-
+    dcgmexporter = "DCGM_FI_DEV_GPU_UTIL|DCGM_FI_DEV_MEM_COPY_UTIL|DCGM_FI_DEV_FB_USED|DCGM_FI_DEV_FB_FREE|DCGM_FI_DEV_GPU_TEMP|DCGM_FI_DEV_POWER_USAGE|DCGM_FI_DEV_XID_ERRORS|DCGM_FI_PROF_GR_ENGINE_ACTIVE"
+  default-targets-scrape-interval-settings: |-
+    dcgmexporter = "30s"

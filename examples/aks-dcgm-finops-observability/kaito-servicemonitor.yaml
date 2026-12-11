@@ -1,0 +1,24 @@
+# Prometheus ServiceMonitor for scraping vLLM /metrics exposed by the KAITO Workspace service.
+# Note: KAITO's GenerateServiceManifest creates the ClusterIP Service with port name "http"
+# (80 -> 5000) without custom metadata labels. Label the Service once before applying:
+#   kubectl label svc workspace-phi-4-mini-tuned -n ai-inference kaito.sh/workspace=workspace-phi-4-mini-tuned
+# Ensure your Prometheus Operator matches the labels on this ServiceMonitor (e.g., release: prometheus).
+
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: kaito-vllm-metrics
+  namespace: ai-inference
+  labels:
+    app.kubernetes.io/part-of: kaito-finops-demo
+spec:
+  selector:
+    matchLabels:
+      kaito.sh/workspace: workspace-phi-4-mini-tuned
+  namespaceSelector:
+    matchNames:
+      - ai-inference
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
