@@ -1,0 +1,143 @@
+# Prometheus alert rules combining NVIDIA DCGM telemetry and KAITO vLLM inference metrics
+# for GPU FinOps governance and SRE reliability on AKS.
+#
+# Key design notes for vLLM workloads:
+# 1. Idle GPUs are split into two actionable states:
+#    - "Loaded & Idle" (vLLM model resident in VRAM with 0 active requests -> scale to zero / consolidate)
+#    - "Empty Idle Node" (near-zero compute AND near-zero VRAM -> release/reclaim GPU VM)
+# 2. vLLM preallocates GPU memory up to `gpu-memory-utilization` (e.g. 0.88-0.90) for its KV cache,
+#    so DCGM_FI_DEV_FB_USED stays high even on healthy pods. Use `vllm:kv_cache_usage_perc` for
+#    vLLM saturation and underutilization alerts instead of framebuffer memory alone.
+# 3. Throttling uses the portable NVML bitmask `DCGM_FI_DEV_CLOCK_THROTTLE_REASONS` (filtering for
+#    hw_slowdown=8, sw_thermal_slowdown=32, hw_thermal_slowdown=64) instead of a fixed temp across SKUs.
+
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: kaito-aks-gpu-finops-sre
+  namespace: ai-inference
+  labels:
+    role: alert-rules
+    app.kubernetes.io/part-of: kaito-finops-demo
+spec:
+  groups:
+    - name: gpu-finops
+      interval: 1m
+      rules:
+        # 1A. Model loaded in vLLM, but zero active/waiting requests for 30m -> scale-to-zero or consolidate
+        - alert: KAITOGPULoadedButIdle
+          expr: >
+            (avg by (node, gpu, modelName) (DCGM_FI_DEV_GPU_UTIL) < 5)
+            and on(node) (
+              sum by (node) (DCGM_FI_DEV_FB_USED)
+              / sum by (node) (DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE)
+            ) >= 0.05
+            and on() (
+              sum(vllm:num_requests_running{namespace="ai-inference"}) == 0
+              and sum(vllm:num_requests_waiting{namespace="ai-inference"}) == 0
+            )
+          for: 30m
+          labels:
+            severity: warning
+            category: finops
+          annotations:
+            summary: "Loaded but idle KAITO GPU on node {{ $labels.node }} ({{ $labels.modelName }})"
+            description: >
+              GPU {{ $labels.gpu }} has a model loaded in VRAM with < 5% compute utilization and
+              0 active vLLM requests for over 30 minutes. Consider consolidating workloads or
+              enabling scale-to-zero / off-hours deallocation.
+
+        # 1B. Empty GPU node (near-zero compute AND < 5% VRAM used) -> release/reclaim node
+        - alert: GPUEmptyNodeIdleWaste
+          expr: >
+            (avg by (node, gpu, modelName) (DCGM_FI_DEV_GPU_UTIL) < 5)
+            and on(node, gpu) (
+              DCGM_FI_DEV_FB_USED
+              / (DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE)
+            ) < 0.05
+          for: 30m
+          labels:
+            severity: warning
+            category: finops
+          annotations:
+            summary: "Empty idle GPU node detected: {{ $labels.node }} ({{ $labels.modelName }})"
+            description: >
+              GPU {{ $labels.gpu }} on node {{ $labels.node }} has < 5% compute and < 5% VRAM allocated
+              for over 30 minutes. Check Karpenter/NAP or Cluster Autoscaler to reclaim the empty GPU VM.
+
+        # 2. vLLM KV-Cache underutilization (better signal than FB_USED since vLLM preallocates VRAM)
+        - alert: KAITOVLLMKVCacheUnderutilized
+          expr: >
+            avg by (namespace, pod) (vllm:kv_cache_usage_perc) < 0.15
+            and on(namespace, pod) sum by (namespace, pod) (vllm:num_requests_running) > 0
+          for: 2h
+          labels:
+            severity: info
+            category: finops
+          annotations:
+            summary: "Low vLLM KV-Cache utilization on {{ $labels.namespace }}/{{ $labels.pod }}"
+            description: >
+              Active vLLM pod is using less than 15% of its allocated KV-Cache over 2 hours.
+              Evaluate a smaller GPU SKU, lowering gpu-memory-utilization, or consolidating traffic.
+
+    - name: gpu-sre-reliability
+      interval: 30s
+      rules:
+        # 3. Real vLLM KV-Cache saturation (replaces raw FB_USED for vLLM workloads)
+        - alert: KAITOVLLMKVCacheSaturationCritical
+          expr: avg by (namespace, pod) (vllm:kv_cache_usage_perc) > 0.90
+          for: 5m
+          labels:
+            severity: critical
+            category: sre
+          annotations:
+            summary: "vLLM KV-Cache above 90% on {{ $labels.namespace }}/{{ $labels.pod }}"
+            description: >
+              KV-Cache pressure exceeded 90% for 5 minutes, risking request preemption, latency spikes,
+              or OOM. Tune max-model-len / max-num-seqs or scale out via KAITO InferenceSet.
+
+        # 4. NVIDIA Xid hardware/driver errors -> early preventive cordon/drain signal
+        - alert: GPUXidHardwareErrorDetected
+          expr: increase(DCGM_FI_DEV_XID_ERRORS[5m]) > 0
+          for: 1m
+          labels:
+            severity: critical
+            category: hardware
+          annotations:
+            summary: "NVIDIA Xid error detected on node {{ $labels.node }}"
+            description: >
+              One or more NVIDIA Xid hardware/driver errors occurred on GPU {{ $labels.gpu }}
+              in the last 5 minutes. Inspect dmesg/nvidia-smi and evaluate preventive cordon and drain.
+
+        # 5. Portable SKU-agnostic hardware/thermal slowdown detection via NVML clock throttle bitmask
+        # Bit 3 (8) = hw_slowdown, Bit 5 (32) = sw_thermal_slowdown, Bit 6 (64) = hw_thermal_slowdown.
+        # Ignores normal idle (bit 0 = 1) and application clock settings (bit 1 = 2).
+        - alert: GPUThermalOrHardwareSlowdown
+          expr: >
+            (
+              ((DCGM_FI_DEV_CLOCK_THROTTLE_REASONS % 16) >= 8)
+              or ((DCGM_FI_DEV_CLOCK_THROTTLE_REASONS % 64) >= 32)
+              or ((DCGM_FI_DEV_CLOCK_THROTTLE_REASONS % 128) >= 64)
+            )
+          for: 5m
+          labels:
+            severity: warning
+            category: hardware
+          annotations:
+            summary: "GPU hardware/thermal clock slowdown on node {{ $labels.node }} (GPU {{ $labels.gpu }})"
+            description: >
+              DCGM reported active hardware or thermal clock throttling (bitmask={{ $value }})
+              for 5 minutes on {{ $labels.node }}. This is SKU-portable and may degrade TTFT/TPOT.
+
+        # 6. vLLM waiting queue saturation
+        - alert: KAITOVLLMRequestQueueHigh
+          expr: sum by (namespace, pod) (vllm:num_requests_waiting) > 10
+          for: 5m
+          labels:
+            severity: warning
+            category: inference
+          annotations:
+            summary: "High vLLM request queue on {{ $labels.namespace }}/{{ $labels.pod }}"
+            description: >
+              More than 10 inference requests have been waiting in the vLLM queue for 5 minutes.
+              Check KAITO InferenceSet autoscaling or GPU saturation.

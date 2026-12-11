@@ -22,6 +22,9 @@ To get started with KAITO, follow the [official documentation](https://kaito-pro
 
 Explore our collection of examples to see KAITO in action:
 
+### [AKS DCGM & FinOps Observability](./examples/aks-dcgm-finops-observability)
+End-to-end GPU observability and FinOps recipe using NVIDIA DCGM Exporter, Azure Managed Prometheus, Grafana dashboards, SRE/FinOps alert rules, and KEDA scale-to-zero for KAITO workloads on AKS
+
 ### [Continue.dev](./examples/continue.dev)
 Guide on integrating Continue.dev with KAITO
 

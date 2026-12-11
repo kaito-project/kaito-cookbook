@@ -1,0 +1,180 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": { "type": "grafana", "uid": "-- Grafana --" },
+        "enable": true,
+        "hide": true,
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Grafana dashboard for monitoring KAITO inference workloads and NVIDIA GPU FinOps & SRE telemetry on AKS via DCGM Exporter and vLLM metrics.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "liveNow": false,
+  "panels": [
+    {
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "id": 1,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "reduceOptions": { "calcs": ["lastNotNull"] }
+      },
+      "title": "Fleet Avg GPU Compute Util (%)",
+      "type": "stat",
+      "targets": [
+        { "expr": "avg(DCGM_FI_DEV_GPU_UTIL)", "legendFormat": "Avg Util" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 25 },
+              { "color": "green", "value": 60 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "id": 2,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "reduceOptions": { "calcs": ["lastNotNull"] }
+      },
+      "title": "Idle GPUs (< 5% Util)",
+      "type": "stat",
+      "targets": [
+        { "expr": "count(avg by (node, gpu) (DCGM_FI_DEV_GPU_UTIL) < 5) or vector(0)", "legendFormat": "Idle GPUs" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 1 },
+              { "color": "red", "value": 2 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "id": 3,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "reduceOptions": { "calcs": ["lastNotNull"] }
+      },
+      "title": "Avg vLLM KV-Cache Usage (%)",
+      "type": "stat",
+      "targets": [
+        { "expr": "100 * avg(vllm:kv_cache_usage_perc)", "legendFormat": "KV-Cache %" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "blue", "value": null },
+              { "color": "green", "value": 20 },
+              { "color": "red", "value": 90 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "id": 4,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "reduceOptions": { "calcs": ["lastNotNull"] }
+      },
+      "title": "NVIDIA Xid Errors (24h)",
+      "type": "stat",
+      "targets": [
+        { "expr": "sum(increase(DCGM_FI_DEV_XID_ERRORS[24h])) or vector(0)", "legendFormat": "Xid Errors" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "id": 5,
+      "title": "GPU Compute Utilization by Node & Model (FinOps Idle Detection)",
+      "type": "timeseries",
+      "targets": [
+        { "expr": "avg by (node, modelName) (DCGM_FI_DEV_GPU_UTIL)", "legendFormat": "{{node}} ({{modelName}})" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "percent", "min": 0, "max": 100 } }
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "id": 6,
+      "title": "vLLM KV-Cache Usage (%) vs. Framebuffer VRAM Allocation (%)",
+      "type": "timeseries",
+      "targets": [
+        { "expr": "100 * avg by (namespace, pod) (vllm:kv_cache_usage_perc)", "legendFormat": "KV-Cache % - {{pod}}" },
+        { "expr": "100 * (DCGM_FI_DEV_FB_USED / (DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE))", "legendFormat": "FB Allocated % - {{node}}" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "percent", "min": 0, "max": 100 } }
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "id": 7,
+      "title": "KAITO vLLM Requests (Running vs. Waiting Queue)",
+      "type": "timeseries",
+      "targets": [
+        { "expr": "sum by (namespace, pod) (vllm:num_requests_running)", "legendFormat": "Running - {{pod}}" },
+        { "expr": "sum by (namespace, pod) (vllm:num_requests_waiting)", "legendFormat": "Waiting - {{pod}}" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0 } }
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "id": 8,
+      "title": "GPU Clock Throttle Reasons & Temperature (C)",
+      "type": "timeseries",
+      "targets": [
+        { "expr": "max by (node, gpu) (DCGM_FI_DEV_CLOCK_THROTTLE_REASONS)", "legendFormat": "Throttle Bitmask - {{node}}" },
+        { "expr": "max by (node, gpu) (DCGM_FI_DEV_GPU_TEMP)", "legendFormat": "Temp C - {{node}}" }
+      ]
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["kaito", "aks", "nvidia", "dcgm", "finops", "vllm"],
+  "templating": { "list": [] },
+  "time": { "from": "now-24h", "to": "now" },
+  "title": "KAITO on AKS - NVIDIA GPU FinOps & SRE Observability",
+  "uid": "kaito-aks-gpu-finops-v1",
+  "version": 1
+}

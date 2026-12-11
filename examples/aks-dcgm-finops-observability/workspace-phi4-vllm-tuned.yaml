@@ -1,0 +1,36 @@
+# KAITO Workspace (kaito.sh/v1beta1) with vLLM inference tuning for production & FinOps.
+# Enables prefix caching (saving compute on repeated system prompts) and bounds
+# gpu-memory-utilization to reduce KV-Cache CUDA OutOfMemoryError risk.
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vllm-finops-inference-params
+  namespace: ai-inference
+data:
+  inference_config.yaml: |
+    vllm:
+      max-model-len: 16384
+      gpu-memory-utilization: 0.88
+      enable-prefix-caching: true
+      max-num-seqs: 64
+      dtype: bfloat16
+---
+apiVersion: kaito.sh/v1beta1
+kind: Workspace
+metadata:
+  name: workspace-phi-4-mini-tuned
+  namespace: ai-inference
+  labels:
+    app.kubernetes.io/part-of: kaito-finops-demo
+    cost-center: ai-platform
+resource:
+  instanceType: "Standard_NC24ads_A100_v4"
+  count: 1
+  labelSelector:
+    matchLabels:
+      apps: phi-4-mini-tuned
+inference:
+  preset:
+    name: "microsoft/Phi-4-mini-instruct"
+  config: "vllm-finops-inference-params"
