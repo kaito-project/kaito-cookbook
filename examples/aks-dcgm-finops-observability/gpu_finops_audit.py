@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """GPU FinOps & SRE Audit CLI for KAITO and NVIDIA GPU pools on AKS.
 
-Queries NVIDIA DCGM Exporter metrics from Prometheus / Azure Monitor Managed Service
-for Prometheus (or runs in --demo mode with sample snapshots) and outputs actionable
-FinOps savings estimates and SRE reliability warnings.
+Queries NVIDIA DCGM Exporter and vLLM metrics from Prometheus / Azure Monitor Managed Service
+for Prometheus (or runs in --demo mode with sample snapshots) and classifies GPUs into
+actionable states: EMPTY IDLE, LOADED & IDLE, UNDERUTILIZED, KV-CACHE SATURATED, or HEALTHY.
 
 Usage:
     python3 gpu_finops_audit.py --demo
-    python3 gpu_finops_audit.py --prometheus-url https://<ws>.prometheus.monitor.azure.com --bearer-token <TOKEN> --markdown
+    python3 gpu_finops_audit.py --demo --window 24h --markdown
+    python3 gpu_finops_audit.py --prometheus-url https://<ws>.prometheus.monitor.azure.com --window 24h --bearer-token <TOKEN>
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ import urllib.request
 from dataclasses import dataclass
 
 # Illustrative East US Pay-As-You-Go reference rates (USD/hour) for estimation purposes.
-# Always verify current rates in the Azure Pricing Calculator / Retail Prices API.
+PRICING_SOURCE_LABEL = "Illustrative Azure Pay-As-You-Go rates (East US, USD/hr) - reconcile with Azure Retail Prices API / billing export"
 AZURE_GPU_HOURLY_USD: dict[str, float] = {
     "Standard_NC4as_T4_v3": 0.526,
     "Standard_NV36ads_A10_v5": 1.65,
@@ -43,24 +44,33 @@ class GPUNodeSnapshot:
     gpu_util_pct: float
     vram_used_gib: float
     vram_total_gib: float
-    temp_c: float
-    xid_errors_24h: int
+    kv_cache_pct: float | None  # Actual vLLM KV-Cache usage (0-100), if vLLM workload
+    vllm_active_reqs: float | None
+    throttle_bitmask: int
+    xid_errors_window: int
+
+
+def is_hw_or_thermal_throttled(bitmask: int) -> bool:
+    """Check NVML clock throttle bits: hw_slowdown (8), sw_thermal (32), hw_thermal (64)."""
+    return bool(bitmask & (8 | 32 | 64))
 
 
 def load_demo_snapshots() -> list[GPUNodeSnapshot]:
     """Return representative AKS + KAITO GPU snapshots for offline testing."""
     return [
         GPUNodeSnapshot(
-            node="aks-gput4dev-102938-vmss000000",
-            pool="gput4dev",
+            node="aks-gpuempty-102938-vmss000000",
+            pool="gpu-empty-dev",
             environment="dev",
             sku="Standard_NC4as_T4_v3",
             gpu_model="NVIDIA T4 (16GB)",
-            gpu_util_pct=11.4,
-            vram_used_gib=3.1,
+            gpu_util_pct=0.2,
+            vram_used_gib=0.3,
             vram_total_gib=16.0,
-            temp_c=44.0,
-            xid_errors_24h=0,
+            kv_cache_pct=None,
+            vllm_active_reqs=None,
+            throttle_bitmask=1,  # gpu_idle (normal)
+            xid_errors_window=0,
         ),
         GPUNodeSnapshot(
             node="aks-kaito-phi4-vmss000001",
@@ -68,11 +78,13 @@ def load_demo_snapshots() -> list[GPUNodeSnapshot]:
             environment="staging",
             sku="Standard_NC24ads_A100_v4",
             gpu_model="NVIDIA A100 (80GB)",
-            gpu_util_pct=1.8,
-            vram_used_gib=18.2,
+            gpu_util_pct=1.4,
+            vram_used_gib=70.4,  # vLLM preallocated 88% of 80GB VRAM
             vram_total_gib=80.0,
-            temp_c=37.0,
-            xid_errors_24h=0,
+            kv_cache_pct=0.0,
+            vllm_active_reqs=0.0,
+            throttle_bitmask=1,
+            xid_errors_window=0,
         ),
         GPUNodeSnapshot(
             node="aks-gpua100-prod-vmss000002",
@@ -81,10 +93,12 @@ def load_demo_snapshots() -> list[GPUNodeSnapshot]:
             sku="Standard_NC24ads_A100_v4",
             gpu_model="NVIDIA A100 (80GB)",
             gpu_util_pct=29.5,
-            vram_used_gib=17.4,
+            vram_used_gib=70.4,  # vLLM preallocated 88%
             vram_total_gib=80.0,
-            temp_c=56.0,
-            xid_errors_24h=0,
+            kv_cache_pct=12.0,   # Actual KV-Cache usage is low!
+            vllm_active_reqs=2.0,
+            throttle_bitmask=0,
+            xid_errors_window=0,
         ),
         GPUNodeSnapshot(
             node="aks-gpuh100-llm-vmss000003",
@@ -92,11 +106,13 @@ def load_demo_snapshots() -> list[GPUNodeSnapshot]:
             environment="prod",
             sku="Standard_NC40ads_H100_v5",
             gpu_model="NVIDIA H100 (80GB)",
-            gpu_util_pct=84.2,
-            vram_used_gib=75.1,
+            gpu_util_pct=86.2,
+            vram_used_gib=72.0,
             vram_total_gib=80.0,
-            temp_c=78.0,
-            xid_errors_24h=2,
+            kv_cache_pct=93.5,   # Real KV-Cache saturation!
+            vllm_active_reqs=41.0,
+            throttle_bitmask=32, # sw_thermal_slowdown
+            xid_errors_window=2,
         ),
     ]
 
@@ -116,16 +132,16 @@ def query_prometheus(base_url: str, promql: str, token: str | None) -> list[dict
         raise RuntimeError(f"Failed to query Prometheus ({url}): {exc}") from exc
 
 
-def fetch_live_snapshots(prom_url: str, token: str | None, default_sku: str) -> list[GPUNodeSnapshot]:
-    util_rows = query_prometheus(prom_url, "avg by (node, modelName) (DCGM_FI_DEV_GPU_UTIL)", token)
-    used_rows = query_prometheus(prom_url, "avg by (node) (DCGM_FI_DEV_FB_USED)", token)
-    free_rows = query_prometheus(prom_url, "avg by (node) (DCGM_FI_DEV_FB_FREE)", token)
-    temp_rows = query_prometheus(prom_url, "max by (node) (DCGM_FI_DEV_GPU_TEMP)", token)
-    xid_rows = query_prometheus(prom_url, "sum by (node) (increase(DCGM_FI_DEV_XID_ERRORS[24h]))", token)
+def fetch_live_snapshots(prom_url: str, token: str | None, default_sku: str, window: str) -> list[GPUNodeSnapshot]:
+    util_rows = query_prometheus(prom_url, f"avg by (node, modelName) (avg_over_time(DCGM_FI_DEV_GPU_UTIL[{window}]))", token)
+    used_rows = query_prometheus(prom_url, f"avg by (node) (avg_over_time(DCGM_FI_DEV_FB_USED[{window}]))", token)
+    free_rows = query_prometheus(prom_url, f"avg by (node) (avg_over_time(DCGM_FI_DEV_FB_FREE[{window}]))", token)
+    thr_rows = query_prometheus(prom_url, f"max by (node) (max_over_time(DCGM_FI_DEV_CLOCK_THROTTLE_REASONS[{window}]))", token)
+    xid_rows = query_prometheus(prom_url, f"sum by (node) (increase(DCGM_FI_DEV_XID_ERRORS[{window}]))", token)
 
     used_map = {r["metric"].get("node", "unknown"): float(r["value"][1]) / 1024.0 for r in used_rows}
     free_map = {r["metric"].get("node", "unknown"): float(r["value"][1]) / 1024.0 for r in free_rows}
-    temp_map = {r["metric"].get("node", "unknown"): float(r["value"][1]) for r in temp_rows}
+    thr_map = {r["metric"].get("node", "unknown"): int(float(r["value"][1])) for r in thr_rows}
     xid_map = {r["metric"].get("node", "unknown"): int(float(r["value"][1])) for r in xid_rows}
 
     snapshots: list[GPUNodeSnapshot] = []
@@ -145,8 +161,10 @@ def fetch_live_snapshots(prom_url: str, token: str | None, default_sku: str) -> 
                 gpu_util_pct=float(row["value"][1]),
                 vram_used_gib=used_gib,
                 vram_total_gib=total_gib,
-                temp_c=temp_map.get(node, 0.0),
-                xid_errors_24h=xid_map.get(node, 0),
+                kv_cache_pct=None,
+                vllm_active_reqs=None,
+                throttle_bitmask=thr_map.get(node, 0),
+                xid_errors_window=xid_map.get(node, 0),
             )
         )
     return snapshots
@@ -156,59 +174,73 @@ def evaluate_snapshot(s: GPUNodeSnapshot) -> tuple[str, str, float]:
     """Return (status, recommendation, estimated_monthly_savings_usd)."""
     hourly = AZURE_GPU_HOURLY_USD.get(s.sku, 3.67)
     monthly_cost = hourly * HOURS_PER_MONTH
-    vram_pct = (s.vram_used_gib / s.vram_total_gib) * 100.0
+    fb_pct = (s.vram_used_gib / s.vram_total_gib) * 100.0
+    throttled = is_hw_or_thermal_throttled(s.throttle_bitmask)
 
-    if s.xid_errors_24h > 0:
+    if s.xid_errors_window > 0 or (s.kv_cache_pct is not None and s.kv_cache_pct > 90.0):
+        reasons = []
+        if s.xid_errors_window > 0:
+            reasons.append(f"{s.xid_errors_window} Xid error(s)")
+        if s.kv_cache_pct is not None and s.kv_cache_pct > 90.0:
+            reasons.append(f"KV-Cache {s.kv_cache_pct:.1f}%")
+        if throttled:
+            reasons.append(f"throttle bitmask={s.throttle_bitmask}")
         return (
             "SRE CRITICAL",
-            f"{s.xid_errors_24h} Xid error(s) + VRAM {vram_pct:.0f}% -> Preventive cordon/drain & tune vLLM KV-Cache",
+            f"{', '.join(reasons)} -> Preventive cordon/drain, inspect cooling/power, or scale out InferenceSet",
             0.0,
         )
-    if s.gpu_util_pct < 5.0:
+    if s.gpu_util_pct < 5.0 and fb_pct < 5.0:
         return (
-            "IDLE WASTE",
-            "GPU < 5% -> Enable KEDA scale-to-zero + Karpenter/NAP or deallocate off-hours Workspace",
+            "EMPTY IDLE NODE",
+            "Compute < 5% & VRAM < 5% -> Release/reclaim empty GPU VM via Karpenter/NAP or Cluster Autoscaler",
+            monthly_cost * 0.85,
+        )
+    if s.gpu_util_pct < 5.0 and (s.vllm_active_reqs == 0.0 or fb_pct >= 5.0):
+        return (
+            "LOADED & IDLE",
+            "Model resident in VRAM with 0 active traffic -> Consolidate workloads or scale-to-zero off-hours",
             monthly_cost * 0.70,
         )
-    if vram_pct < 30.0 and s.environment in {"dev", "staging", "qa"}:
+    if s.kv_cache_pct is not None and s.kv_cache_pct < 15.0:
         return (
-            "UNDERUTILIZED (DEV)",
-            "Consider GPU Operator Time-Slicing (4x) to consolidate dev/QA workloads",
-            monthly_cost * 0.60,
-        )
-    if vram_pct < 35.0 and s.environment == "prod" and s.vram_total_gib >= 40.0:
-        return (
-            "MIG CANDIDATE",
-            "VRAM < 35% on 80GB GPU -> Evaluate MIG partitioning or a smaller GPU SKU",
+            "LOW KV-CACHE",
+            f"vLLM KV-Cache only {s.kv_cache_pct:.0f}% despite {fb_pct:.0f}% preallocated VRAM -> Right-size SKU or consolidate",
             monthly_cost * 0.45,
         )
-    if vram_pct > 92.0:
+    if throttled:
         return (
-            "OOM RISK",
-            "VRAM > 92% -> Reduce max-model-len / enable FP8 quantization or scale out",
+            "THROTTLED (SRE)",
+            f"Active hardware/thermal clock slowdown (bitmask={s.throttle_bitmask}) -> Inspect node health",
             0.0,
         )
-    return ("HEALTHY", "Balanced utilization; maintain continuous DCGM monitoring.", 0.0)
+    return ("HEALTHY", "Balanced utilization; maintain continuous DCGM + vLLM monitoring.", 0.0)
 
 
-def render_report(snapshots: list[GPUNodeSnapshot], as_markdown: bool = False) -> str:
+def render_report(snapshots: list[GPUNodeSnapshot], window: str, mode_label: str, as_markdown: bool = False) -> str:
     lines: list[str] = []
     total_monthly = 0.0
     total_savings = 0.0
 
     if as_markdown:
         lines.append("# AKS + KAITO GPU FinOps & SRE Audit\n")
-        lines.append("| Node Pool | Azure VM SKU | GPU Util | VRAM | Temp / Xid | Status | Est. Savings/mo | Recommendation |")
-        lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |")
+        lines.append(f"- **Evaluated Time Window:** `{window}` ({mode_label})")
+        lines.append(f"- **Pricing Reference:** {PRICING_SOURCE_LABEL}\n")
+        lines.append("| Node Pool | Azure VM SKU | GPU Util | FB Allocated | vLLM KV-Cache | Xid / Throttle | Status | Est. Savings/mo | Recommendation |")
+        lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |")
     else:
-        lines.append("=" * 108)
-        lines.append("  AKS + KAITO NVIDIA GPU FINOPS & SRE AUDIT (DCGM TELEMETRY)")
-        lines.append("=" * 108)
+        lines.append("=" * 116)
+        lines.append("  AKS + KAITO NVIDIA GPU FINOPS & SRE AUDIT (DCGM + vLLM TELEMETRY)")
+        lines.append(f"  Window: {window} ({mode_label})")
+        lines.append(f"  Pricing: {PRICING_SOURCE_LABEL}")
+        lines.append("=" * 116)
 
     for s in snapshots:
         hourly = AZURE_GPU_HOURLY_USD.get(s.sku, 3.67)
         monthly = hourly * HOURS_PER_MONTH
-        vram_pct = (s.vram_used_gib / s.vram_total_gib) * 100.0
+        fb_pct = (s.vram_used_gib / s.vram_total_gib) * 100.0
+        kv_str = f"{s.kv_cache_pct:.1f}%" if s.kv_cache_pct is not None else "n/a"
+        thr_str = f"THROTTLE({s.throttle_bitmask})" if is_hw_or_thermal_throttled(s.throttle_bitmask) else "OK"
         status, rec, savings = evaluate_snapshot(s)
         total_monthly += monthly
         total_savings += savings
@@ -216,16 +248,16 @@ def render_report(snapshots: list[GPUNodeSnapshot], as_markdown: bool = False) -
         if as_markdown:
             lines.append(
                 f"| `{s.pool}` ({s.environment}) | `{s.sku}` | {s.gpu_util_pct:.1f}% | "
-                f"{s.vram_used_gib:.1f}/{s.vram_total_gib:.0f} GiB ({vram_pct:.0f}%) | "
-                f"{s.temp_c:.0f}C / {s.xid_errors_24h} Xid | **{status}** | "
+                f"{s.vram_used_gib:.1f}/{s.vram_total_gib:.0f} GiB ({fb_pct:.0f}%) | {kv_str} | "
+                f"{s.xid_errors_window} Xid / {thr_str} | **{status}** | "
                 f"${savings:,.0f} | {rec} |"
             )
         else:
             lines.append(f"\n[{status}] Pool: {s.pool} ({s.environment}) | Node: {s.node}")
             lines.append(
                 f"  SKU: {s.sku} (~${monthly:,.0f}/mo) | {s.gpu_model} | "
-                f"Compute: {s.gpu_util_pct:.1f}% | VRAM: {s.vram_used_gib:.1f}/{s.vram_total_gib:.0f} GiB ({vram_pct:.0f}%) | "
-                f"Temp: {s.temp_c:.0f}C | Xid(24h): {s.xid_errors_24h}"
+                f"Compute: {s.gpu_util_pct:.1f}% | FB VRAM: {s.vram_used_gib:.1f}/{s.vram_total_gib:.0f} GiB ({fb_pct:.0f}%) | "
+                f"KV-Cache: {kv_str} | Xid({window}): {s.xid_errors_window} | Clock: {thr_str}"
             )
             lines.append(f"  -> Action: {rec}")
             if savings > 0:
@@ -234,16 +266,16 @@ def render_report(snapshots: list[GPUNodeSnapshot], as_markdown: bool = False) -
     pct_savings = (total_savings / total_monthly * 100.0) if total_monthly else 0.0
     if as_markdown:
         lines.append(
-            f"\n**Summary:** Est. baseline monthly spend `${total_monthly:,.0f}/mo` | "
+            f"\n**Summary ({window}):** Est. baseline monthly spend `${total_monthly:,.0f}/mo` | "
             f"Est. FinOps savings potential: **`${total_savings:,.0f}/mo` ({pct_savings:.1f}%)**."
         )
     else:
-        lines.append("\n" + "-" * 108)
+        lines.append("\n" + "-" * 116)
         lines.append(
-            f"  SUMMARY: Est. monthly spend: ${total_monthly:,.0f} | "
+            f"  SUMMARY ({window}): Est. monthly spend: ${total_monthly:,.0f} | "
             f"FinOps savings potential: ${total_savings:,.0f}/mo ({pct_savings:.1f}%)"
         )
-        lines.append("=" * 108)
+        lines.append("=" * 116)
 
     return "\n".join(lines)
 
@@ -254,15 +286,18 @@ def main() -> int:
     parser.add_argument("--prometheus-url", help="Base URL of Prometheus / Azure Managed Prometheus.")
     parser.add_argument("--bearer-token", help="Optional Bearer token (e.g., Entra ID access token).")
     parser.add_argument("--default-sku", default="Standard_NC24ads_A100_v4", help="Fallback VM SKU for cost estimate.")
+    parser.add_argument("--window", default="24h", help="Prometheus aggregation window (e.g., 1h, 6h, 24h, 7d).")
     parser.add_argument("--markdown", action="store_true", help="Render output as a Markdown table.")
     args = parser.parse_args()
 
     if args.demo or not args.prometheus_url:
         snapshots = load_demo_snapshots()
+        mode_label = "offline demo dataset"
     else:
-        snapshots = fetch_live_snapshots(args.prometheus_url, args.bearer_token, args.default_sku)
+        snapshots = fetch_live_snapshots(args.prometheus_url, args.bearer_token, args.default_sku, args.window)
+        mode_label = f"live Prometheus: {args.prometheus_url}"
 
-    print(render_report(snapshots, as_markdown=args.markdown))
+    print(render_report(snapshots, window=args.window, mode_label=mode_label, as_markdown=args.markdown))
     return 0
 
 

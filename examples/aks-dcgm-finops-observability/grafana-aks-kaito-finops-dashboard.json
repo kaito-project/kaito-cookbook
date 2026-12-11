@@ -81,10 +81,10 @@
         "graphMode": "area",
         "reduceOptions": { "calcs": ["lastNotNull"] }
       },
-      "title": "Avg VRAM Allocation (%)",
+      "title": "Avg vLLM KV-Cache Usage (%)",
       "type": "stat",
       "targets": [
-        { "expr": "100 * avg(DCGM_FI_DEV_FB_USED / (DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE))", "legendFormat": "Avg VRAM %" }
+        { "expr": "100 * avg(vllm:kv_cache_usage_perc)", "legendFormat": "KV-Cache %" }
       ],
       "fieldConfig": {
         "defaults": {
@@ -93,8 +93,8 @@
             "mode": "absolute",
             "steps": [
               { "color": "blue", "value": null },
-              { "color": "green", "value": 40 },
-              { "color": "red", "value": 92 }
+              { "color": "green", "value": 20 },
+              { "color": "red", "value": 90 }
             ]
           }
         }
@@ -139,10 +139,11 @@
     {
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
       "id": 6,
-      "title": "VRAM Utilization Ratio by Node / Pod (OOM & Right-Sizing)",
+      "title": "vLLM KV-Cache Usage (%) vs. Framebuffer VRAM Allocation (%)",
       "type": "timeseries",
       "targets": [
-        { "expr": "100 * (DCGM_FI_DEV_FB_USED / (DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE))", "legendFormat": "{{node}} / {{exported_pod}}" }
+        { "expr": "100 * avg by (namespace, pod) (vllm:kv_cache_usage_perc)", "legendFormat": "KV-Cache % - {{pod}}" },
+        { "expr": "100 * (DCGM_FI_DEV_FB_USED / (DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE))", "legendFormat": "FB Allocated % - {{node}}" }
       ],
       "fieldConfig": { "defaults": { "unit": "percent", "min": 0, "max": 100 } }
     },
@@ -160,11 +161,11 @@
     {
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
       "id": 8,
-      "title": "GPU Temperature (C) & Power Draw (W)",
+      "title": "GPU Clock Throttle Reasons & Temperature (C)",
       "type": "timeseries",
       "targets": [
-        { "expr": "max by (node, gpu) (DCGM_FI_DEV_GPU_TEMP)", "legendFormat": "Temp C - {{node}}" },
-        { "expr": "avg by (node, gpu) (DCGM_FI_DEV_POWER_USAGE)", "legendFormat": "Power W - {{node}}" }
+        { "expr": "max by (node, gpu) (DCGM_FI_DEV_CLOCK_THROTTLE_REASONS)", "legendFormat": "Throttle Bitmask - {{node}}" },
+        { "expr": "max by (node, gpu) (DCGM_FI_DEV_GPU_TEMP)", "legendFormat": "Temp C - {{node}}" }
       ]
     }
   ],

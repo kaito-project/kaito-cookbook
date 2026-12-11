@@ -76,8 +76,9 @@ kubectl apply -f ama-metrics-dcgm-configmap.yaml
 
 Key DCGM metrics collected:
 - `DCGM_FI_DEV_GPU_UTIL`: GPU compute utilization (%)
-- `DCGM_FI_DEV_FB_USED` / `DCGM_FI_DEV_FB_FREE`: Framebuffer VRAM used vs. free (MiB)
+- `DCGM_FI_DEV_FB_USED` / `DCGM_FI_DEV_FB_FREE`: Framebuffer VRAM allocated vs. free (MiB)
 - `DCGM_FI_PROF_GR_ENGINE_ACTIVE`: Active graphics/compute engine ratio (useful for MIG slices)
+- `DCGM_FI_DEV_CLOCK_THROTTLE_REASONS`: Portable NVML bitmask for hardware/thermal clock slowdowns
 - `DCGM_FI_DEV_GPU_TEMP`: GPU temperature (°C)
 - `DCGM_FI_DEV_POWER_USAGE`: Power draw (Watts)
 - `DCGM_FI_DEV_XID_ERRORS`: NVIDIA hardware/driver Xid error counter
@@ -94,13 +95,17 @@ kubectl apply -f prometheus-gpu-finops-alerts.yaml
 
 ### Core PromQL Queries Included
 
-| Alert / Goal | PromQL Expression | Actionable Outcome |
+> **Why vLLM needs its own KV-Cache & request metrics:** vLLM preallocates GPU memory up to `gpu-memory-utilization` (e.g., `0.88`) on startup, so `DCGM_FI_DEV_FB_USED` stays near that fraction even on healthy, idle pods. Pairing DCGM with `vllm:kv_cache_usage_perc` and `vllm:num_requests_running` prevents false VRAM alerts and clearly separates **loaded-but-idle** GPUs from **empty** GPU nodes.
+
+| Alert / Goal | PromQL Signal | Actionable Outcome |
 | :--- | :--- | :--- |
-| **Idle GPU Waste (FinOps)** | `avg by (node, gpu, modelName) (DCGM_FI_DEV_GPU_UTIL) < 5` (`for: 30m`) | Flag idle GPUs for scale-to-zero or off-hours deallocation. |
-| **Underutilized VRAM** | `(DCGM_FI_DEV_FB_USED / (DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE)) < 0.25` | Identify workloads suited for smaller SKUs, MIG, or Time-Slicing. |
-| **VRAM OOM Risk (SRE)** | `(DCGM_FI_DEV_FB_USED / (DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE)) > 0.92` | Prevent `CUDA OutOfMemoryError` by tuning `max-model-len` / scaling out. |
+| **Loaded & Idle GPU (FinOps)** | `DCGM_FI_DEV_GPU_UTIL < 5` + VRAM `>= 5%` + `vllm:num_requests_running == 0` (`30m`) | Consolidate workloads or scale-to-zero / deallocate off-hours. |
+| **Empty Idle GPU Node (FinOps)** | `DCGM_FI_DEV_GPU_UTIL < 5` + `FB_USED / total < 5%` (`30m`) | Verify Karpenter/NAP or Cluster Autoscaler reclaims the empty GPU VM. |
+| **Low vLLM KV-Cache (FinOps)** | `vllm:kv_cache_usage_perc < 0.15` while active (`2h`) | Right-size GPU SKU or consolidate inference traffic. |
+| **vLLM KV-Cache Saturation (SRE)** | `vllm:kv_cache_usage_perc > 0.90` (`5m`) | Tune `max-model-len` / `max-num-seqs` or scale out via `InferenceSet`. |
 | **NVIDIA Xid Errors (SRE)** | `increase(DCGM_FI_DEV_XID_ERRORS[5m]) > 0` | Detect hardware faults early for preventive node `cordon`/`drain`. |
-| **vLLM Request Queue** | `sum by (namespace, pod) (vllm:num_requests_waiting) > 10` | Detect inference saturation before TTFT/TPOT SLO breach. |
+| **Hardware/Thermal Throttling (SRE)** | `DCGM_FI_DEV_CLOCK_THROTTLE_REASONS` bits `8`, `32`, `64` (`5m`) | Portable across GPU SKUs (avoids hard-coding a single °C threshold). |
+| **vLLM Request Queue** | `sum by (namespace, pod) (vllm:num_requests_waiting) > 10` (`5m`) | Detect inference saturation before TTFT/TPOT SLO breach. |
 
 ---
 
@@ -123,10 +128,10 @@ For standalone staging or business-hours-only vLLM deployments sharing the same 
 > **Note:** Avoid pointing a generic KEDA `ScaledObject` directly at a StatefulSet/Deployment owned by a KAITO `Workspace` reconciler. For native KAITO autoscaling, use `InferenceSet` with the official [KAITO Autoscaling guide](https://kaito-project.github.io/kaito/docs/autoscaling).
 
 ### Local FinOps CLI Audit (No Cluster Required to Try)
-Run the zero-dependency audit script in demo mode to preview how DCGM telemetry maps to estimated monthly savings and SRE recommendations:
+Run the zero-dependency audit script in demo mode to preview how DCGM + vLLM telemetry classifies nodes (**Empty Idle**, **Loaded & Idle**, **Low KV-Cache**, **SRE Critical**) and prints the evaluated window and pricing source alongside each estimate:
 
 ```bash
-python3 gpu_finops_audit.py --demo
+python3 gpu_finops_audit.py --demo --window 24h
 ```
 
 Or query your live Prometheus / Azure Managed Prometheus endpoint and export a Markdown report:
@@ -134,6 +139,7 @@ Or query your live Prometheus / Azure Managed Prometheus endpoint and export a M
 ```bash
 python3 gpu_finops_audit.py \
   --prometheus-url "https://<YOUR_WORKSPACE>.prometheus.monitor.azure.com" \
+  --window 24h \
   --bearer-token "$AZURE_PROM_TOKEN" \
   --markdown
 ```
